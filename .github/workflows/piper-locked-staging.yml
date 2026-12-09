@@ -123,8 +123,11 @@ jobs:
                           assert base64.urlsafe_b64encode(hashlib.sha256(raw).digest()).decode().rstrip("=")==h[7:]
                       parts=PurePosixPath(n).parts
                       if parts[0].endswith(".data"):
-                          # Only unneeded wheel scripts/headers are excluded from import staging.
-                          assert len(parts)>2 and parts[1] in ("scripts","headers"),n
+                          # RECORD verification above covers every member. Do not install
+                          # wheel installation-scheme data into the import directory.
+                          # This is probe-only staging, not a complete wheel installation.
+                          assert len(parts)>2 and parts[1] in ("scripts","headers","data"),n
+                          print("VERIFIED NON-IMPORT MEMBER OMITTED",n)
                           continue
                       assert not n.endswith(".pth"),n
                       dest=site/n
