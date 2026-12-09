@@ -1,0 +1,82 @@
+name: Signed native ONNX alternative assessment
+on:
+  workflow_dispatch:
+permissions: {}
+concurrency:
+  group: piper-public-security-evidence
+  cancel-in-progress: false
+jobs:
+  candidate:
+    if: ${{ github.event.repository.visibility == 'public' && github.ref == 'refs/heads/main' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Acquire official Microsoft NuGet CPU package and verify author signature
+        shell: bash
+        run: |
+          set -euo pipefail
+          umask 077
+          work=$(mktemp -d "$RUNNER_TEMP/ort-signed.XXXXXXXX")
+          echo "ORT_SIGNED_WORK=$work" >> "$GITHUB_ENV"
+          export DOTNET_CLI_TELEMETRY_OPTOUT=1 DOTNET_SKIP_FIRST_TIME_EXPERIENCE=1
+          export DOTNET_NOLOGO=1 DOTNET_NUGET_SIGNATURE_VERIFICATION=true
+          export NUGET_CERT_REVOCATION_MODE=online
+          url=https://api.nuget.org/v3-flatcontainer/microsoft.ml.onnxruntime/1.32.0/microsoft.ml.onnxruntime.1.32.0.nupkg
+          curl --fail --silent --show-error --location --proto '=https' --proto-redir '=https' --connect-timeout 15 --max-time 90 --max-filesize 250000000 "$url" -o "$work/ort.nupkg"
+          sha256sum "$work/ort.nupkg"
+          # Microsoft published this author-signing fingerprint for use beginning 2026-09-23:
+          # https://devblogs.microsoft.com/dotnet/microsoft-author-signing-certificate-update-2026/
+          # Do not accept an unknown signer or disable certificate trust/revocation.
+          dotnet --version
+          timeout 90 dotnet nuget verify "$work/ort.nupkg" --all --certificate-fingerprint 9A1B131BEE0605433056A4EA3815478A8E177961A968C6C0027C1093D1FEB630 --verbosity detailed > "$work/verify.log" 2>&1 || { cat "$work/verify.log"; exit 1; }
+          cat "$work/verify.log"
+          # Strict diagnostic: any warning needs review, not automatic approval.
+          if grep -Ei 'warning NU[0-9]+|error NU[0-9]+' "$work/verify.log"; then exit 1; fi
+      - name: Compare the signed Linux CPU binary with the quarantined wheel
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import os, hashlib, re, subprocess, zipfile
+          from pathlib import Path
+          work=Path(os.environ["ORT_SIGNED_WORK"])
+          with zipfile.ZipFile(work/"ort.nupkg") as z:
+              names=z.namelist()
+              assert len(names)==len(set(names))
+              assert ".signature.p7s" in names
+              binaries=[n for n in names if n.startswith("runtimes/linux-x64/native/") and n.rsplit("/",1)[-1] in ("libonnxruntime.so","libonnxruntime.so.1.32.0")]
+              assert len(binaries)==1,binaries
+              info=z.getinfo(binaries[0]); assert 0<info.file_size<100*1024*1024
+              blob=z.read(info); assert blob.startswith(b"\x7fELF")
+              digest=hashlib.sha256(blob).hexdigest()
+              print("Signed package Linux CPU binary SHA256",digest)
+              print("Identical to quarantined wheel:",digest=="6c1585d1bbf45b0712ea4a21b705c5fcb4ba04ff2e30f1fbf81a49faf658638f")
+              p=work/"inspect-only.so"; p.write_bytes(blob)
+              print("Package manifest/SBOM names:",[n for n in names if any(x in n.lower() for x in ("sbom","spdx","cyclonedx","_manifest","nuspec","thirdpartynotices"))])
+          # Never dlopen, execute, install, or run ldd against the candidate.
+          for arg in ("-dW","-nW"):
+              s=subprocess.check_output(["readelf",arg,str(p)],text=True,timeout=15)
+              for line in s.splitlines():
+                  if any(x in line for x in ("NEEDED","RUNPATH","RPATH","Build ID")): print(line.strip())
+          markers=subprocess.check_output(["strings","-a",str(p)],text=True,errors="replace",timeout=20)
+          for line in markers.splitlines():
+              if "ORT Build Info:" in line: print(line[:400])
+          paths=sorted(set(re.findall(r"/[^\s]+/buildtrees/[^ /]+/src/[^ /]+",markers)))
+          for path in paths[:100]: print("NATIVE BUILD PATH",path)
+          old=bool(re.search(r"mbedtls/src/v3\.6\.[0-6](?:-|/|\b)",markers))
+          print("Pre-3.6.7 Mbed TLS build marker:",old)
+          print("Missing markers are NOT proof of absence; signed artifact is NOT a compiled SBOM.")
+          if old or digest=="6c1585d1bbf45b0712ea4a21b705c5fcb4ba04ff2e30f1fbf81a49faf658638f":
+              print("REMEDIATION_CANDIDATE=REJECT")
+          else:
+              print("REMEDIATION_CANDIDATE=REVIEW_REQUIRED")
+          PY
+      - name: Preserve approval locks and remove all temporary files
+        if: ${{ always() }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ -n "${ORT_SIGNED_WORK:-}" && "$ORT_SIGNED_WORK" == "$RUNNER_TEMP"/ort-signed.* ]]; then rm -rf -- "$ORT_SIGNED_WORK"; fi
+          echo "INFERENCE_APPROVED=false"
+          echo "COMMERCIAL_APPROVED=false"
+          echo "No inference, model acquisition, uploads, package installation or caching."
