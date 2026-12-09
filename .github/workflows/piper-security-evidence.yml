@@ -1,0 +1,208 @@
+name: Piper public acquisition and security evidence
+on:
+  workflow_dispatch:
+permissions: {}
+concurrency:
+  group: piper-public-security-evidence
+  cancel-in-progress: false
+jobs:
+  evidence:
+    if: ${{ github.event.repository.visibility == 'public' && github.ref == 'refs/heads/main' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    steps:
+      - name: Exercise actual resource enforcement
+        shell: bash
+        run: |
+          set -euo pipefail
+          export LC_ALL=C
+          base=(sudo -n systemd-run --wait --pipe --quiet -p DynamicUser=yes -p NoNewPrivileges=yes -p PrivateNetwork=yes -p ProtectSystem=strict -p ProtectHome=yes -p PrivateTmp=yes -p KillMode=control-group -p MemorySwapMax=0 -p RestrictAddressFamilies=AF_UNIX)
+          "${base[@]}" --collect -p MemoryMax=3G -p CPUQuota=50% -p TasksMax=8 -p RuntimeMaxSec=15s /usr/bin/python3 -c '
+          import os, socket, threading, time
+          from pathlib import Path
+          assert os.getuid()!=0
+          cg=next(x.split(":",2)[2] for x in Path("/proc/self/cgroup").read_text().splitlines() if x.startswith("0::"))
+          root=Path("/sys/fs/cgroup")/cg.lstrip("/")
+          for k,v in {"memory.max":"3221225472","memory.swap.max":"0","pids.max":"8"}.items():
+              assert (root/k).read_text().strip()==v
+          q,p=map(int,(root/"cpu.max").read_text().split()); assert q*2==p
+          try:
+              socket.socket(socket.AF_INET,socket.SOCK_STREAM)
+          except OSError:
+              print("IPv4 socket denied")
+          else:
+              raise RuntimeError("IPv4 socket allowed")
+          try:
+              Path("/etc/piper-preflight-test").write_text("probe")
+          except OSError:
+              print("Protected system write denied")
+          else:
+              raise RuntimeError("Protected system write allowed")
+          event=threading.Event()
+          threads=[]
+          try:
+              for _ in range(16):
+                  t=threading.Thread(target=event.wait); t.start(); threads.append(t)
+          except RuntimeError:
+              print("Thread creation denied by task limit; started",len(threads))
+              assert 1<=len(threads)<=7
+              assert int((root/"pids.current").read_text())<=8
+              assert int(dict(line.split() for line in (root/"pids.events").read_text().splitlines())["max"])>0
+          else:
+              raise RuntimeError("Task limit not enforced")
+          finally:
+              event.set()
+              for t in threads: t.join()
+          def throttled():
+              return int(dict(line.split() for line in (root/"cpu.stat").read_text().splitlines())["nr_throttled"])
+          before=throttled(); deadline=time.monotonic()+2
+          while time.monotonic()<deadline: pass
+          assert throttled()>before
+          print("Actual CPU throttling verified")'
+          # Failure is expected; verify the service result rather than accepting any nonzero exit.
+          oom="piper-oom-probe-${GITHUB_RUN_ID}.service"
+          wall="piper-wall-probe-${GITHUB_RUN_ID}.service"
+          trap 'sudo -n systemctl stop "$oom" "$wall" >/dev/null 2>&1 || true; sudo -n systemctl reset-failed "$oom" "$wall" >/dev/null 2>&1 || true' EXIT
+          if "${base[@]}" --unit="$oom" -p MemoryMax=64M -p TasksMax=8 -p RuntimeMaxSec=12s -p OOMPolicy=kill /usr/bin/python3 -c 'x=bytearray(160*1024*1024); print(len(x))'; then
+            echo "Memory limit failed"; exit 1
+          fi
+          test "$(systemctl show "$oom" -p Result --value)" = oom-kill
+          echo "Actual cgroup OOM kill verified"
+          if "${base[@]}" --unit="$wall" -p MemoryMax=64M -p TasksMax=8 -p RuntimeMaxSec=2s -p TimeoutStopSec=2s /usr/bin/python3 -c 'import time; time.sleep(30)'; then
+            echo "Timeout failed"; exit 1
+          fi
+          test "$(systemctl show "$wall" -p Result --value)" = timeout
+          echo "Actual systemd wall timeout verified"
+      - name: Acquire and inspect public artifacts without executing them
+        if: ${{ always() && !cancelled() }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          umask 077
+          mkdir -p "$RUNNER_TEMP/piper-evidence"
+          python3 - <<'PY'
+          import base64,csv,hashlib,io,json,os,re,stat,subprocess,urllib.request,urllib.parse,zipfile
+          from pathlib import Path,PurePosixPath
+          from email.parser import BytesParser
+          root=Path(os.environ["RUNNER_TEMP"])/"piper-evidence"
+          pins=[('piper-tts', '1.9.0', 'piper_tts-1.9.0-cp39-abi3-manylinux_2_17_x86_64.manylinux2014_x86_64.manylinux_2_28_x86_64.whl', '4be8082097089185fcdc69b7b818413a0294522119d21e90dad511f6b7ab5dc9'), ('onnxruntime', '1.32.0', 'onnxruntime-1.32.0-cp313-cp313-manylinux_2_28_x86_64.whl', '02ea12a28c069ea8510093d95a7f6ff8126bfd9fc5c0d3381c03b80fb2b424ba'), ('flatbuffers', '25.12.19', 'flatbuffers-25.12.19-py2.py3-none-any.whl', '7634f50c427838bb021c2d66a3d1168e9d199b0607e6329399f04846d42e20b4'), ('pathvalidate', '3.3.1', 'pathvalidate-3.3.1-py3-none-any.whl', '5263baab691f8e1af96092fa5137ee17df5bdfbd6cff1fcac4d6ef4bc2e1735f')]
+          def get(url,limit):
+              assert urllib.parse.urlparse(url).scheme=="https"
+              with urllib.request.urlopen(url,timeout=30) as r:
+                  assert urllib.parse.urlparse(r.url).scheme=="https"
+                  data=r.read(limit+1)
+              assert len(data)<=limit
+              return data
+          def save(url,name,digest,limit):
+              data=get(url,limit)
+              assert hashlib.sha256(data).hexdigest()==digest, name
+              (root/name).write_bytes(data)
+              print("SHA256 VERIFIED",name,digest,len(data),flush=True)
+              return data
+          def listing(p,v):
+              return json.loads(get(f"https://pypi.org/pypi/{p}/{v}/json",4*1024*1024))
+          # Three dependencies previously available only as installed files.
+          # Record upstream-selected hashes; not equivalent to independent prior pins.
+          for p,v,pattern in [
+              ("numpy","2.3.5",r"numpy-2\.3\.5-cp313-cp313-manylinux[^/]*x86_64\.whl"),
+              ("protobuf","6.33.6",r"protobuf-6\.33\.6-cp[0-9]+-abi3-manylinux[^/]*x86_64\.whl"),
+              ("packaging","25.0",r"packaging-25\.0-py3-none-any\.whl")]:
+              candidates=[x for x in listing(p,v)["urls"] if re.fullmatch(pattern,x["filename"]) and not x["yanked"]]
+              assert len(candidates)==1,(p,[x["filename"] for x in candidates])
+              x=candidates[0]
+              pins.append((p,v,x["filename"],x["digests"]["sha256"]))
+              print("UPSTREAM SELECTED ONLY",p,x["filename"],x["digests"]["sha256"])
+          for p,v,name,digest in pins:
+              matches=[x for x in listing(p,v)["urls"] if x["filename"]==name]
+              assert len(matches)==1 and not matches[0]["yanked"]
+              x=matches[0]; assert x["digests"]["sha256"]==digest
+              assert urllib.parse.urlparse(x["url"]).hostname=="files.pythonhosted.org"
+              data=save(x["url"],name,digest,100*1024*1024)
+              with zipfile.ZipFile(io.BytesIO(data)) as z:
+                  infos=z.infolist(); names=[i.filename for i in infos]
+                  assert len(names)==len(set(names)) and len(names)<10000
+                  assert sum(i.file_size for i in infos)<400*1024*1024
+                  for i in infos:
+                      path=PurePosixPath(i.filename)
+                      assert not path.is_absolute() and ".." not in path.parts and "\\" not in i.filename
+                      assert not stat.S_ISLNK(i.external_attr>>16)
+                  assert z.testzip() is None
+                  record=next(n for n in names if n.endswith(".dist-info/RECORD"))
+                  rows=list(csv.reader(io.StringIO(z.read(record).decode())))
+                  seen=set()
+                  for n,h,size in rows:
+                      assert n in names and n not in seen
+                      seen.add(n)
+                      if n==record:
+                          assert not h and not size
+                          continue
+                      assert h.startswith("sha256=")
+                      raw=z.read(n)
+                      assert len(raw)==int(size)
+                      assert base64.urlsafe_b64encode(hashlib.sha256(raw).digest()).decode().rstrip("=")==h[7:]
+                  assert seen=={i.filename for i in infos if not i.is_dir()}
+                  meta=BytesParser().parsebytes(z.read(next(n for n in names if n.endswith(".dist-info/METADATA"))))
+                  print("RECORD VERIFIED",p,len(rows)-1,"Requires-Dist",meta.get_all("Requires-Dist",[]))
+                  print("LICENSE FILES",p,[n for n in names if "license" in n.lower() or "notice" in n.lower()][:30])
+                  for n in names:
+                      if re.search(r"\.so(?:\.[^/]*)?$",n):
+                          raw=z.read(n)
+                          if not raw.startswith(b"\x7fELF"): continue
+                          f=root/"inspect.elf"; f.write_bytes(raw)
+                          res=subprocess.run(["readelf","-d","-n",str(f)],capture_output=True,text=True,check=True,timeout=10)
+                          print("ELF",p,n,hashlib.sha256(raw).hexdigest())
+                          for line in res.stdout.splitlines():
+                              if any(t in line for t in ("NEEDED","RPATH","RUNPATH","Build ID")): print(line.strip())
+                          f.unlink()
+              # OSV query for the exact Python package/version. No package execution.
+              request=urllib.request.Request("https://api.osv.dev/v1/query",data=json.dumps({"package":{"ecosystem":"PyPI","name":p},"version":v}).encode(),headers={"Content-Type":"application/json"})
+              try:
+                  with urllib.request.urlopen(request,timeout=20) as r: osv=json.load(r)
+                  print("OSV",p,v,[a["id"] for a in osv.get("vulns",[])])
+              except Exception as e:
+                  print("OSV UNAVAILABLE",p,type(e).__name__)
+          base="https://huggingface.co/rhasspy/piper-voices/resolve/0ca208afc2a2ee102b1e961e72e0a7e4907be3d0/en/en_US/joe/medium/"
+          save(base+"en_US-joe-medium.onnx.json","en_US-joe-medium.onnx.json","9b91a652090ffa8a49e36569afa9acc8ead2b3a22a950e8e6ca11914f3e85d56",64*1024)
+          model=save(base+"en_US-joe-medium.onnx","en_US-joe-medium.onnx","abf4b998e34045cbd00eaf050de2de620f81ded6eb8b85a24b022a1c2b3f08d2",70*1024*1024)
+          assert len(model)==63221984
+          # Source manifests are evidence, not proof of the compiled dependency set.
+          sources=[
+              ("piper-cmake","https://raw.githubusercontent.com/OHF-Voice/piper1-gpl/6383ff2c30fcae15d2a6a32aab6e9ebb5cd82d84/CMakeLists.txt"),
+              ("ort-deps","https://raw.githubusercontent.com/microsoft/onnxruntime/v1.32.0/cmake/deps.txt")]
+          for name,url in sources:
+              try:
+                  b=get(url,512*1024)
+                  print("SOURCE MANIFEST",name,hashlib.sha256(b).hexdigest())
+                  for line in b.decode().splitlines():
+                      if any(s in line.lower() for s in ("git_tag","espeak","protobuf","flatbuffers","abseil","onnx;","re2;")): print(line[:500])
+              except Exception as e: print("SOURCE EVIDENCE UNAVAILABLE",name,type(e).__name__)
+          print("No inference packages installed or imported. Native patch clearance remains manual.")
+          PY
+      - name: Verify published cryptographic attestations
+        if: ${{ always() && !cancelled() }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          umask 077
+          # Separate disposable verifier environment; no inference package installation.
+          # Official PyPI verifier pinned; transitive toolchain resolution is provisional.
+          v="$RUNNER_TEMP/piper-verifier"
+          python3 -m venv "$v"
+          export PIP_CONFIG_FILE=/dev/null PIP_DISABLE_PIP_VERSION_CHECK=1 PIP_NO_INPUT=1
+          "$v/bin/python" -m pip --isolated install --index-url https://pypi.org/simple --only-binary=:all: --no-cache-dir 'pypi-attestations==0.0.30'
+          "$v/bin/python" -m pip check
+          "$v/bin/python" -m pip freeze
+          root="$RUNNER_TEMP/piper-evidence"
+          timeout 90 "$v/bin/pypi-attestations" verify pypi --repository https://github.com/OHF-Voice/piper1-gpl "$root/piper_tts-1.9.0-cp39-abi3-manylinux_2_17_x86_64.manylinux2014_x86_64.manylinux_2_28_x86_64.whl"
+          timeout 90 "$v/bin/pypi-attestations" verify pypi --repository https://github.com/thombashi/pathvalidate "$root/pathvalidate-3.3.1-py3-none-any.whl"
+          echo "Publisher signatures verified conditional on verifier trust; no inference approval"
+      - name: Cleanup and retain fail-closed decision
+        if: ${{ always() }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          rm -rf -- "$RUNNER_TEMP/piper-evidence" "$RUNNER_TEMP/piper-verifier"
+          echo "INSTALLATION_APPROVED=false"
+          echo "INFERENCE_APPROVED=false"
+          echo "COMMERCIAL_APPROVED=false"
+          echo "No artifacts or caches retained; native patch and full sandbox review required."
