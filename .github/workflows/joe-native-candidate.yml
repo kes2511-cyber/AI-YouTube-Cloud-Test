@@ -1,0 +1,227 @@
+name: Joe first-audio native C candidate
+on:
+  workflow_dispatch:
+permissions: {}
+concurrency:
+  group: piper-public-security-evidence
+  cancel-in-progress: false
+jobs:
+  candidate:
+    if: ${{ github.event.repository.visibility == 'public' && github.ref == 'refs/heads/main' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 8
+    steps:
+      - name: Prepare smallest native inference candidate
+        shell: bash
+        run: |
+          set -euo pipefail
+          umask 022
+          work=$(mktemp -d "$RUNNER_TEMP/joe-native.XXXXXXXX")
+          echo "JOE_WORK=$work" >> "$GITHUB_ENV"
+          export JOE_WORK="$work"
+          python3 - <<'PY'
+          import hashlib,io,json,os,re,subprocess,urllib.request,zipfile
+          from pathlib import Path
+          work=Path(os.environ["JOE_WORK"])
+          root=work/"root"; root.mkdir()
+          for d in ("app","model","out","tmp","proc","dev","sys"): (root/d).mkdir()
+          def get(url,limit):
+              with urllib.request.urlopen(url,timeout=40) as r:
+                  assert r.url.startswith("https://")
+                  data=r.read(limit+1)
+              assert len(data)<=limit
+              return data
+          def sha(b): return hashlib.sha256(b).hexdigest()
+          name="onnxruntime-1.32.0-cp313-cp313-manylinux_2_28_x86_64.whl"
+          digest="02ea12a28c069ea8510093d95a7f6ff8126bfd9fc5c0d3381c03b80fb2b424ba"
+          data=json.loads(get("https://pypi.org/pypi/onnxruntime/1.32.0/json",4*1024*1024))
+          x=[x for x in data["urls"] if x["filename"]==name]
+          assert len(x)==1 and not x[0]["yanked"] and x[0]["digests"]["sha256"]==digest
+          assert x[0]["url"].startswith("https://files.pythonhosted.org/")
+          wheel=get(x[0]["url"],80*1024*1024); assert sha(wheel)==digest
+          with zipfile.ZipFile(io.BytesIO(wheel)) as z:
+              lib=z.read("onnxruntime/capi/libonnxruntime.so.1.32.0")
+              assert len(lib)==34824680 and sha(lib)=="6c1585d1bbf45b0712ea4a21b705c5fcb4ba04ff2e30f1fbf81a49faf658638f"
+              (root/"app/libonnxruntime.so.1.32.0").write_bytes(lib)
+              print("Native library exact hash verified; not loaded")
+          dynamic=subprocess.check_output(["readelf","-dW",str(root/"app/libonnxruntime.so.1.32.0")],text=True)
+          needed=set(re.findall(r"Shared library: \[([^\]]+)\]",dynamic))
+          assert needed=={"libdl.so.2","librt.so.1","libpthread.so.0","libstdc++.so.6","libm.so.6","libgcc_s.so.1","libc.so.6","ld-linux-x86-64.so.2"}
+          print("Exact dynamic dependency set:",sorted(needed))
+          # The selected core .so does not directly link OpenBLAS or Python.
+          # No Python wheel is installed or imported.
+          rev="fab30a46491a40f5e4c968b80e8a59acbbb91b53"
+          base=f"https://raw.githubusercontent.com/microsoft/onnxruntime/{rev}/include/onnxruntime/core/session/"
+          for file,blob in [
+              ("onnxruntime_c_api.h","dd778fd3e4f3e9bdd005ca2ed9d388ca28372a4c"),
+              ("onnxruntime_ep_c_api.h","a6efd52362e5479928fd0116e7146e32fe4ce776"),
+              ("onnxruntime_error_code.h","732fcd7a82eaa0208c7c97aa5f2fb2b0c694456f")]:
+              b=get(base+file,2*1024*1024)
+              assert hashlib.sha1(b"blob "+str(len(b)).encode()+b"\0"+b).hexdigest()==blob,file
+              (work/file).write_bytes(b)
+          base="https://huggingface.co/rhasspy/piper-voices/resolve/0ca208afc2a2ee102b1e961e72e0a7e4907be3d0/en/en_US/joe/medium/"
+          model=get(base+"en_US-joe-medium.onnx",70*1024*1024)
+          assert len(model)==63221984 and sha(model)=="abf4b998e34045cbd00eaf050de2de620f81ded6eb8b85a24b022a1c2b3f08d2"
+          (root/"model/joe.onnx").write_bytes(model)
+          cfg=get(base+"en_US-joe-medium.onnx.json",64*1024)
+          assert len(cfg)==6284 and sha(cfg)=="9b91a652090ffa8a49e36569afa9acc8ead2b3a22a950e8e6ca11914f3e85d56"
+          c=json.loads(cfg); m=c["phoneme_id_map"]
+          ids=m["^"]+m["_"]
+          for p in ("h","ə","l","ˈ","oʊ","."): ids+=m[p]+m["_"]
+          ids+=m["$"]
+          assert ids==[1,0,20,0,59,0,24,0,120,0,165,0,10,0,2]
+          assert c["audio"]["sample_rate"]==22050 and c["num_speakers"]==1
+          assert [c["inference"][k] for k in ("noise_scale","length_scale","noise_w")]==[0.5,1.0,0.333]
+          print("Pinned model, configuration and fixed phoneme input verified")
+          PY
+          cat > "$work/worker.c" <<'C'
+          #define _GNU_SOURCE
+          #include "onnxruntime_c_api.h"
+          #include <dlfcn.h>
+          #include <errno.h>
+          #include <fcntl.h>
+          #include <math.h>
+          #include <stdint.h>
+          #include <stdio.h>
+          #include <stdlib.h>
+          #include <string.h>
+          #include <sys/statvfs.h>
+          #include <unistd.h>
+          #include <sys/socket.h>
+          #include <sys/types.h>
+          /* No command-line or environment override. Requires separately reviewed source change. */
+          static const int inference_approved=0;
+          static const OrtApi *api;
+          static void check(OrtStatus *s) {
+            if(s){ fprintf(stderr,"ORT: %s\n",api->GetErrorMessage(s)); api->ReleaseStatus(s); exit(1); }
+          }
+          static void require(int b,const char *s){if(!b){fprintf(stderr,"FAIL: %s\n",s);exit(1);}}
+          static void u16(FILE *f,uint16_t x){require(fputc(x&255,f)!=EOF && fputc(x>>8,f)!=EOF,"write");}
+          static void u32(FILE *f,uint32_t x){u16(f,x&65535);u16(f,x>>16);}
+          static void tag(FILE *f,const char *s){require(fwrite(s,1,4,f)==4,"tag");}
+          static int infer(void) {
+            require(inference_approved,"native approval remains false");
+            void *h=dlopen("/app/libonnxruntime.so.1.32.0",RTLD_NOW|RTLD_LOCAL);
+            require(h!=NULL,"load ORT");
+            const OrtApiBase *(*getbase)(void)=(const OrtApiBase *(*)(void))dlsym(h,"OrtGetApiBase");
+            require(getbase!=NULL,"ORT entry");
+            api=getbase()->GetApi(ORT_API_VERSION); require(api!=NULL,"ORT API");
+            OrtEnv *env=NULL; OrtSessionOptions *opt=NULL; OrtSession *session=NULL;
+            check(api->CreateEnv(ORT_LOGGING_LEVEL_WARNING,"joe-fixed", &env));
+            check(api->CreateSessionOptions(&opt));
+            check(api->SetIntraOpNumThreads(opt,2));
+            check(api->SetInterOpNumThreads(opt,1));
+            check(api->SetSessionExecutionMode(opt,ORT_SEQUENTIAL));
+            check(api->SetSessionGraphOptimizationLevel(opt,ORT_DISABLE_ALL));
+            check(api->CreateSession(env,"/model/joe.onnx",opt,&session));
+            size_t ni=0,no=0; check(api->SessionGetInputCount(session,&ni)); check(api->SessionGetOutputCount(session,&no));
+            require(ni==3 && no==1,"input/output count");
+            OrtAllocator *allocator=NULL; char *output=NULL;
+            check(api->GetAllocatorWithDefaultOptions(&allocator));
+            check(api->SessionGetOutputName(session,0,allocator,&output));
+            int64_t ids[]={1,0,20,0,59,0,24,0,120,0,165,0,10,0,2};
+            int64_t len[]={15}, d0[]={1,15},d1[]={1},d2[]={3};
+            float scales[]={0.5f,1.0f,0.333f};
+            OrtMemoryInfo *mem=NULL; OrtValue *in[3]={NULL}, *out=NULL;
+            check(api->CreateCpuMemoryInfo(OrtArenaAllocator,OrtMemTypeDefault,&mem));
+            check(api->CreateTensorWithDataAsOrtValue(mem,ids,sizeof(ids),d0,2,ONNX_TENSOR_ELEMENT_DATA_TYPE_INT64,&in[0]));
+            check(api->CreateTensorWithDataAsOrtValue(mem,len,sizeof(len),d1,1,ONNX_TENSOR_ELEMENT_DATA_TYPE_INT64,&in[1]));
+            check(api->CreateTensorWithDataAsOrtValue(mem,scales,sizeof(scales),d2,1,ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT,&in[2]));
+            const char *names[]={"input","input_lengths","scales"}, *outs[]={output};
+            check(api->Run(session,NULL,names,(const OrtValue *const *)in,3,outs,1,&out));
+            OrtTensorTypeAndShapeInfo *shape=NULL; size_t n=0,nd=0;
+            ONNXTensorElementDataType type; void *raw=NULL;
+            check(api->GetTensorTypeAndShape(out,&shape)); check(api->GetTensorElementType(shape,&type));
+            check(api->GetDimensionsCount(shape,&nd)); require(nd>0 && nd<=4,"shape rank");
+            int64_t dims[4]; check(api->GetDimensions(shape,dims,nd));
+            int nonunit=0; for(size_t i=0;i<nd;i++) if(dims[i]!=1) nonunit++;
+            check(api->GetTensorShapeElementCount(shape,&n));
+            require(type==ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT && nonunit==1 && n>=2205 && n<=220500,"audio shape");
+            check(api->GetTensorMutableData(out,&raw)); float *audio=raw; float peak=0;
+            for(size_t i=0;i<n;i++){require(isfinite(audio[i]),"finite audio"); if(fabsf(audio[i])>peak)peak=fabsf(audio[i]);}
+            require(peak>1e-6f,"non-silent audio");
+            int fd=open("/out/hello.wav",O_WRONLY|O_CREAT|O_EXCL|O_NOFOLLOW,0600);require(fd>=0,"exclusive output");
+            FILE *f=fdopen(fd,"wb"); require(f!=NULL,"stream");
+            tag(f,"RIFF");u32(f,36+2*n);tag(f,"WAVE");tag(f,"fmt ");u32(f,16);u16(f,1);u16(f,1);
+            u32(f,22050);u32(f,44100);u16(f,2);u16(f,16);tag(f,"data");u32(f,2*n);
+            for(size_t i=0;i<n;i++){int16_t v=(int16_t)lrintf(audio[i]/peak*0.9f*32767.0f);u16(f,(uint16_t)v);}
+            require(fclose(f)==0,"close WAV");
+            printf("GENUINE WAV samples=%zu\n",n);
+            api->ReleaseTensorTypeAndShapeInfo(shape);api->ReleaseValue(out);
+            for(int i=0;i<3;i++)api->ReleaseValue(in[i]);
+            api->ReleaseMemoryInfo(mem); allocator->Free(allocator,output);
+            api->ReleaseSession(session);api->ReleaseSessionOptions(opt);api->ReleaseEnv(env);
+            return 0;
+          }
+          static int probe(void){
+            require(getpid()==1 && getuid()==65534 && getgid()==65534,"private PID namespace and UID");
+            require(access("/etc/os-release",F_OK)!=0,"host marker absent");
+            int fd=open("/model/write-probe",O_CREAT|O_WRONLY,0600);require(fd<0,"model readonly");
+            int s=socket(AF_INET,SOCK_STREAM,0);
+            if(s>=0){close(s);/* Docker network namespace is isolated but AF_INET creation is permitted by default. */}
+            struct statvfs v;require(statvfs("/out",&v)==0,"output stat");
+            require((uint64_t)v.f_blocks*v.f_frsize<=1048576,"output quota");
+            char block[4096]={0};fd=open("/out/quota-test",O_CREAT|O_EXCL|O_WRONLY,0600);require(fd>=0,"output writable");
+            size_t total=0;int full=0;
+            while(total<2*1048576){ssize_t n=write(fd,block,sizeof(block)); if(n<0){require(errno==ENOSPC,"expected quota error");full=1;break;}require(n>0,"write");total+=n;}
+            require(full && total<=1048576,"bounded output enforced");
+            require(close(fd)==0 && unlink("/out/quota-test")==0,"cleanup");
+            puts("PRIVATE PID / READONLY MODEL / 1 MIB OUTPUT QUOTA PROBE PASSED; no inference library loaded");
+            return 0;
+          }
+          int main(int argc,char **argv){
+            if(argc==2 && strcmp(argv[1],"--probe")==0)return probe();
+            if(argc==2 && strcmp(argv[1],"--infer")==0)return infer();
+            return 2;
+          }
+          C
+          gcc -std=c11 -O2 -Wall -Wextra -Werror -fstack-protector-strong -D_FORTIFY_SOURCE=2 -Wl,-z,relro,-z,now -I"$work" "$work/worker.c" -ldl -lm -o "$work/root/app/worker"
+          # Only inspect trusted newly compiled executable and system libraries with ldd.
+          # The unexecuted ORT core is not linked into the probe.
+          python3 - <<'PY'
+          import os,re,shutil,subprocess
+          from pathlib import Path
+          root=Path(os.environ["JOE_WORK"])/"root"
+          libs=set()
+          def add(f):
+              r=subprocess.check_output(["ldd",str(f)],text=True)
+              assert "not found" not in r
+              for line in r.splitlines():
+                  m=re.search(r"(?:=>\s*|^\s*)(/[^\s]+)\s+\(",line)
+                  if m: libs.add(m.group(1))
+          add(root/"app/worker")
+          ld=subprocess.check_output(["/sbin/ldconfig","-p"],text=True)
+          for n in ("libdl.so.2","librt.so.1","libpthread.so.0","libstdc++.so.6","libm.so.6","libgcc_s.so.1","libc.so.6"):
+              matches=[l.split("=>",1)[1].strip() for l in ld.splitlines() if l.strip().startswith(n+" ") and "x86-64" in l]
+              assert matches,n
+              libs.add(matches[0]);add(matches[0])
+          for p in libs:
+              dst=root/p.lstrip("/");dst.parent.mkdir(parents=True,exist_ok=True);shutil.copy2(p,dst)
+          print("Native candidate compiled; trusted host runtime libraries staged:",len(libs))
+          PY
+      - name: Exercise new PID namespace and output quota only
+        shell: bash
+        run: |
+          set -euo pipefail
+          image="joe-native-probe:${GITHUB_RUN_ID}"
+          name="joe-native-probe-${GITHUB_RUN_ID}"
+          trap 'docker rm -f "$name" >/dev/null 2>&1 || true; docker image rm "$image" >/dev/null 2>&1 || true' EXIT
+          # Import a local root filesystem, not a registry image. No host mounts.
+          tar -C "$JOE_WORK/root" -cf - . | docker import - "$image"
+          args=(--pull=never --rm --network=none --ipc=none --read-only --cap-drop=ALL --security-opt=no-new-privileges --pids-limit=32 --memory=3g --memory-swap=3g --cpus=2 --user=65534:65534 --tmpfs=/out:rw,noexec,nosuid,nodev,size=1m,mode=1777)
+          timeout 30 docker run --name "$name" "${args[@]}" "$image" /app/worker --probe
+          # Negative control: inference is denied before dlopen. Not an inference attempt.
+          if timeout 15 docker run --name "$name" "${args[@]}" "$image" /app/worker --infer >"$JOE_WORK/denied.log" 2>&1; then
+            echo "Approval gate unexpectedly opened"; exit 1
+          fi
+          grep -F "FAIL: native approval remains false" "$JOE_WORK/denied.log"
+          echo "Native library was not executed; no genuine WAV created"
+      - name: Cleanup and retain security decision
+        if: ${{ always() }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ -n "${JOE_WORK:-}" && "$JOE_WORK" == "$RUNNER_TEMP"/joe-native.* ]]; then rm -rf -- "$JOE_WORK"; fi
+          echo "INFERENCE_APPROVED=false"
+          echo "COMMERCIAL_APPROVED=false"
+          echo "Compiled native dependency provenance and full inference-specific syscall policy remain unresolved."
