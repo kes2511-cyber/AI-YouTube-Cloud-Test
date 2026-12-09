@@ -1,0 +1,276 @@
+name: Piper locked staging and native security review
+on:
+  workflow_dispatch:
+permissions: {}
+concurrency:
+  group: piper-public-security-evidence
+  cancel-in-progress: false
+jobs:
+  evidence:
+    if: ${{ github.event.repository.visibility == 'public' && github.ref == 'refs/heads/main' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - name: Review verifier and native source dependency evidence
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import json, urllib.request, hashlib
+          def get(url, body=None):
+              req=urllib.request.Request(url,data=None if body is None else json.dumps(body).encode(),headers={"Content-Type":"application/json","User-Agent":"public-security-diagnostics"})
+              with urllib.request.urlopen(req,timeout=20) as r:
+                  b=r.read(4*1024*1024+1)
+              if len(b)>4*1024*1024: raise ValueError("response too large")
+              return b
+          # Exact versions observed in the previous attestation-verifier pip freeze.
+          observed="""annotated-types==0.8.0 certifi==2026.11.20 cffi==2.1.1 charset-normalizer==3.5.3 cryptography==51.0.1 dnspython==2.9.2 email-validator==2.4.0 id==1.6.1 idna==3.21 markdown-it-py==4.3.0 mdurl==0.1.2 packaging==26.4 platformdirs==4.14.10 pyasn1==0.6.5 pycparser==3.12 pydantic==2.14.4 pydantic-core==2.50.5 pygments==2.21.0 pyjwt==2.15.1 pypi-attestations==0.0.30 requests==2.34.2 rfc3161-client==1.0.9 rfc3986==2.0.0 rfc8785==0.1.4 rich==15.0.0 securesystemslib==1.6.0 sigstore==4.6.0 sigstore-models==0.0.6 sigstore-rekor-types==0.0.18 tuf==7.0.1 typing-inspection==0.4.5 typing-extensions==4.16.0 urllib3==2.8.0"""
+          labels=observed.split()
+          queries=[{"package":{"ecosystem":"PyPI","name":s.split("==")[0]},"version":s.split("==")[1]} for s in labels]
+          def scan(labels,queries):
+              data=json.loads(get("https://api.osv.dev/v1/querybatch",{"queries":queries}))
+              results=data["results"]; assert len(results)==len(labels)
+              flagged=[]
+              for name,r in zip(labels,results):
+                  if r.get("next_page_token"): raise RuntimeError("OSV result paginated; review incomplete")
+                  ids=[v["id"] for v in r.get("vulns",[])]
+                  print("OSV",name,ids,flush=True)
+                  if ids: flagged.append(name)
+              return flagged
+          findings=scan(labels,queries)
+          print("Verifier package scan:",len(labels),"entries; findings:",findings,"; original verifier hashes and native trust NOT established")
+          sources=[
+              ("piper-cmake","https://raw.githubusercontent.com/OHF-Voice/piper1-gpl/6383ff2c30fcae15d2a6a32aab6e9ebb5cd82d84/CMakeLists.txt","f7d53f91c1324500ea08912c68e998e3a8ea6c8bcbdaf8e3b5a706b3242c07de"),
+              ("ort-deps","https://raw.githubusercontent.com/microsoft/onnxruntime/v1.32.0/cmake/deps.txt","233aefddef359b7ad8f74e2a8df9542a8871ff9f70c00be65d254ec110d1eaf0")]
+          for name,url,expected in sources:
+              b=get(url); assert hashlib.sha256(b).hexdigest()==expected
+              print("Source manifest match",name)
+              if name=="ort-deps":
+                  for line in b.decode().splitlines():
+                      if line and not line.startswith("#"): print("DECLARED",line)
+          fix="58f1e0b6a4e6aa55621c6f01118994d01fd6f68c"
+          espeak="724808c5a83f9ef95fdd0db886ba7ba537ff224a"
+          ancestry=json.loads(get("https://api.github.com/repos/espeak-ng/espeak-ng/compare/"+fix+"..."+espeak))
+          assert ancestry["merge_base_commit"]["sha"]==fix and ancestry["behind_by"]==0
+          print("eSpeak declared source descends from five-CVE fix",ancestry["ahead_by"],"commits ahead")
+          refs=[("espeak-ng/espeak-ng",espeak),("microsoft/onnxruntime","v1.32.0"),("google/flatbuffers","v23.5.26"),("OpenMathLib/OpenBLAS","v0.3.30"),("onnx/onnx","v1.23.2"),("protocolbuffers/protobuf","v33.6"),("abseil/abseil-cpp","20250814.0"),("eigen-mirror/eigen","bc3b39870ecb690a623a3f49149a358b95c5781d"),("google/re2","2024-07-02"),("pybind/pybind11","v3.0.2")]
+          labels=[]; qs=[]
+          for repo,ref in refs:
+              try:
+                  commit=json.loads(get("https://api.github.com/repos/"+repo+"/commits/"+ref))["sha"]
+                  assert len(commit)==40
+                  labels.append(repo+"@"+commit); qs.append({"commit":commit})
+              except Exception as e: print("SOURCE REF UNAVAILABLE",repo,ref,type(e).__name__)
+          if qs: print("Native source scan findings",scan(labels,qs))
+          print("Source scans are not compiled SBOM or reachability proof; missing database coverage remains unknown.")
+          PY
+      - name: Stage hash-locked files and build private Python root
+        shell: bash
+        run: |
+          set -euo pipefail
+          umask 022
+          root=$(mktemp -d /var/tmp/piper-root.XXXXXXXX)
+          echo "PIPER_ROOT=$root" >> "$GITHUB_ENV"
+          chmod 755 "$root"
+          export PIPER_ROOT="$root"
+          python3 - <<'PY'
+          import base64,csv,hashlib,io,json,os,re,shutil,stat,subprocess,urllib.request,urllib.parse,zipfile
+          from pathlib import Path,PurePosixPath
+          root=Path(os.environ["PIPER_ROOT"])
+          site=root/"runtime/site"
+          site.mkdir(parents=True)
+          (root/"model").mkdir()
+          for d in ("out","tmp","dev","proc","sys","etc","home","run"): (root/d).mkdir()
+          pins=[
+              ("piper-tts","1.9.0","piper_tts-1.9.0-cp39-abi3-manylinux_2_17_x86_64.manylinux2014_x86_64.manylinux_2_28_x86_64.whl","4be8082097089185fcdc69b7b818413a0294522119d21e90dad511f6b7ab5dc9"),
+              ("onnxruntime","1.32.0","onnxruntime-1.32.0-cp313-cp313-manylinux_2_28_x86_64.whl","02ea12a28c069ea8510093d95a7f6ff8126bfd9fc5c0d3381c03b80fb2b424ba"),
+              ("pathvalidate","3.3.1","pathvalidate-3.3.1-py3-none-any.whl","5263baab691f8e1af96092fa5137ee17df5bdfbd6cff1fcac4d6ef4bc2e1735f"),
+              ("flatbuffers","25.12.19","flatbuffers-25.12.19-py2.py3-none-any.whl","7634f50c427838bb021c2d66a3d1168e9d199b0607e6329399f04846d42e20b4"),
+              ("numpy","2.3.5","numpy-2.3.5-cp313-cp313-manylinux_2_27_x86_64.manylinux_2_28_x86_64.whl","11e06aa0af8c0f05104d56450d6093ee639e15f24ecf62d417329d06e522e017"),
+              ("protobuf","6.33.6","protobuf-6.33.6-cp39-abi3-manylinux2014_x86_64.whl","e9db7e292e0ab79dd108d7f1a94fe31601ce1ee3f7b79e0692043423020b0593"),
+              ("packaging","25.0","packaging-25.0-py3-none-any.whl","29572ef2b1f17581046b3a2227d5c611fb25ec70ca1ba8554b24b0e69331a484")]
+          def get(url,limit):
+              assert urllib.parse.urlparse(url).scheme=="https"
+              with urllib.request.urlopen(url,timeout=45) as r:
+                  assert urllib.parse.urlparse(r.url).scheme=="https"
+                  b=r.read(limit+1)
+              assert len(b)<=limit
+              return b
+          def sha(b): return hashlib.sha256(b).hexdigest()
+          hashes={}
+          for project,version,name,digest in pins:
+              data=json.loads(get(f"https://pypi.org/pypi/{project}/{version}/json",4*1024*1024))
+              matches=[x for x in data["urls"] if x["filename"]==name]
+              assert len(matches)==1
+              x=matches[0]
+              assert not x["yanked"] and x["digests"]["sha256"]==digest
+              assert urllib.parse.urlparse(x["url"]).hostname=="files.pythonhosted.org"
+              blob=get(x["url"],100*1024*1024); assert sha(blob)==digest
+              with zipfile.ZipFile(io.BytesIO(blob)) as z:
+                  infos=z.infolist(); names=[i.filename for i in infos]
+                  assert len(names)==len(set(names)) and len(names)<10000 and sum(i.file_size for i in infos)<400*1024*1024
+                  for i in infos:
+                      p=PurePosixPath(i.filename)
+                      assert not p.is_absolute() and ".." not in p.parts and "\\" not in i.filename and not stat.S_ISLNK(i.external_attr>>16)
+                  rec=next(n for n in names if n.endswith(".dist-info/RECORD"))
+                  seen=set()
+                  for n,h,size in csv.reader(io.StringIO(z.read(rec).decode())):
+                      assert n in names and n not in seen; seen.add(n)
+                      raw=z.read(n)
+                      if n==rec: assert not h and not size
+                      else:
+                          assert h.startswith("sha256=") and len(raw)==int(size)
+                          assert base64.urlsafe_b64encode(hashlib.sha256(raw).digest()).decode().rstrip("=")==h[7:]
+                      parts=PurePosixPath(n).parts
+                      if parts[0].endswith(".data"):
+                          # Only unneeded wheel scripts/headers are excluded from import staging.
+                          assert len(parts)>2 and parts[1] in ("scripts","headers"),n
+                          continue
+                      assert not n.endswith(".pth"),n
+                      dest=site/n
+                      assert not dest.exists(),n
+                      dest.parent.mkdir(parents=True,exist_ok=True); dest.write_bytes(raw)
+                      hashes[str(dest.relative_to(root))]=sha(raw)
+                  assert seen=={i.filename for i in infos if not i.is_dir()}
+              print("STAGED WITHOUT IMPORT",name,digest,flush=True)
+          base="https://huggingface.co/rhasspy/piper-voices/resolve/0ca208afc2a2ee102b1e961e72e0a7e4907be3d0/en/en_US/joe/medium/"
+          for name,digest,limit in [
+              ("en_US-joe-medium.onnx","abf4b998e34045cbd00eaf050de2de620f81ded6eb8b85a24b022a1c2b3f08d2",70*1024*1024),
+              ("en_US-joe-medium.onnx.json","9b91a652090ffa8a49e36569afa9acc8ead2b3a22a950e8e6ca11914f3e85d56",64*1024)]:
+              b=get(base+name,limit); assert sha(b)==digest
+              if name.endswith(".onnx"): assert len(b)==63221984
+              dest=root/"model"/name; dest.write_bytes(b); hashes[str(dest.relative_to(root))]=digest
+          # Use runner-provisioned CPython 3.13 only, never a downloaded executable.
+          cache=Path("/opt/hostedtoolcache/Python")
+          versions=sorted(cache.glob("3.13.*/x64"),key=lambda p:tuple(map(int,p.parent.name.split("."))))
+          assert versions,"CPython 3.13 runner toolcache missing"
+          prefix=versions[-1]
+          executable=prefix/"bin/python3.13"
+          assert executable.is_file()
+          print("Runner Python candidate",prefix.parent.name,sha(executable.read_bytes()))
+          pyroot=root/"runtime/python"; (pyroot/"bin").mkdir(parents=True)
+          (pyroot/"lib").mkdir()
+          shutil.copy2(executable,pyroot/"bin/python3.13")
+          shutil.copytree(prefix/"lib/python3.13",pyroot/"lib/python3.13",ignore=shutil.ignore_patterns("site-packages","__pycache__","test","tests","*.pyc"))
+          for f in (prefix/"lib").glob("libpython3.13.so*"): shutil.copy2(f,pyroot/"lib"/f.name)
+          # ldd is used only on trusted runner Python and system libraries, NOT staged wheels.
+          libs=set()
+          def deps(f):
+              r=subprocess.run(["ldd",str(f)],capture_output=True,text=True,timeout=10)
+              assert r.returncode==0 and "not found" not in r.stdout,(f,r.stdout,r.stderr)
+              for line in r.stdout.splitlines():
+                  m=re.search(r"(?:=>\s*|^\s*)(/[^\s]+)\s+\(",line)
+                  if m: libs.add(m.group(1))
+          deps(executable)
+          for f in (prefix/"lib/python3.13/lib-dynload").glob("*.so"): deps(f)
+          ld=subprocess.check_output(["/sbin/ldconfig","-p"],text=True)
+          for name in ("libc.so.6","libm.so.6","libdl.so.2","librt.so.1","libpthread.so.0","libstdc++.so.6","libgcc_s.so.1","libz.so.1","libseccomp.so.2"):
+              paths=[line.split("=>",1)[1].strip() for line in ld.splitlines() if line.strip().startswith(name+" ") and "x86-64" in line]
+              assert paths,name
+              libs.add(paths[0]); deps(paths[0])
+          for f in sorted(libs):
+              dst=root/f.lstrip("/"); dst.parent.mkdir(parents=True,exist_ok=True); shutil.copy2(f,dst)
+          (root/"runtime/staged-hashes.json").write_text(json.dumps(hashes,sort_keys=True))
+          print("Staged file hashes:",len(hashes),"trusted runner dependency paths:",len(libs))
+          PY
+          cat > "$root/runtime/worker.py" <<'PY'
+          # A fixed-purpose containment probe and locked future narration entrypoint.
+          import ctypes as C
+          import errno,hashlib,json,os,socket,sys,threading,wave
+          from pathlib import Path
+          # Not a runtime toggle. A reviewed new source revision is required to enable inference.
+          INFERENCE_APPROVED=False
+          if sys.argv!=["/runtime/worker.py","--probe"]:
+              raise SystemExit("Inference remains locked")
+          def restrict():
+              lib=C.CDLL("libseccomp.so.2")
+              lib.seccomp_init.argtypes=[C.c_uint32]; lib.seccomp_init.restype=C.c_void_p
+              lib.seccomp_syscall_resolve_name.argtypes=[C.c_char_p]; lib.seccomp_syscall_resolve_name.restype=C.c_int
+              lib.seccomp_rule_add_array.argtypes=[C.c_void_p,C.c_uint32,C.c_int,C.c_uint,C.c_void_p]; lib.seccomp_rule_add_array.restype=C.c_int
+              lib.seccomp_attr_set.argtypes=[C.c_void_p,C.c_int,C.c_uint32]
+              lib.seccomp_load.argtypes=[C.c_void_p]; lib.seccomp_release.argtypes=[C.c_void_p]
+              ctx=lib.seccomp_init(0x7fff0000); assert ctx
+              class Comparison(C.Structure):
+                  _fields_=[("arg",C.c_uint),("op",C.c_int),("a",C.c_uint64),("b",C.c_uint64)]
+              def deny(name,error=errno.EPERM,cmp=None):
+                  nr=lib.seccomp_syscall_resolve_name(name.encode()); assert nr>=0,name
+                  assert lib.seccomp_rule_add_array(ctx,0x00050000|error,nr,int(cmp is not None),C.byref(cmp) if cmp is not None else None)==0,name
+              for name in ("socket","socketpair","connect","execve","execveat","fork","vfork","unshare","setns","mount","umount2","ptrace","bpf","io_uring_setup","pidfd_getfd","open_by_handle_at","userfaultfd","process_vm_readv","process_vm_writev"): deny(name)
+              deny("clone3",errno.ENOSYS)
+              deny("clone",cmp=Comparison(0,7,0x10000,0)) # disallow clone without CLONE_THREAD
+              assert lib.seccomp_attr_set(ctx,4,1)==0 # TSYNC
+              assert lib.seccomp_load(ctx)==0
+              lib.seccomp_release(ctx)
+          assert sys.version_info[:2]==(3,13) and os.getuid()!=0
+          restrict()
+          def denied(fn):
+              try: fn()
+              except OSError: return
+              raise RuntimeError("Operation unexpectedly permitted")
+          denied(lambda:socket.socket(socket.AF_INET,socket.SOCK_STREAM))
+          denied(lambda:socket.socket(socket.AF_UNIX,socket.SOCK_STREAM))
+          denied(lambda:Path("/runtime/probe-write").write_text("x"))
+          denied(lambda:Path("/model/probe-write").write_text("x"))
+          denied(lambda:Path("/host-only-preflight-marker").read_text())
+          denied(lambda:os.execve("/runtime/python/bin/python3.13",["python3.13","-c","pass"],{}))
+          try:
+              child=os.fork()
+          except OSError: pass
+          else:
+              if child==0: os._exit(99)
+              os.waitpid(child,0); raise RuntimeError("Process creation allowed")
+          verified=json.loads(Path("/runtime/staged-hashes.json").read_text())
+          for path,digest in verified.items():
+              with open("/"+path,"rb") as f: assert hashlib.file_digest(f,"sha256").hexdigest()==digest,path
+          seen=[]
+          threads=[threading.Thread(target=lambda:seen.append(1)) for _ in range(2)]
+          for t in threads:t.start()
+          for t in threads:t.join()
+          assert len(seen)==2
+          Path("/out/probe.txt").write_text("PASS")
+          print("PRIVATE ROOT PROBE PASSED; staged files:",len(verified),"; inference packages not imported")
+          # Future adapter design: explicit CPU-only ORT SessionOptions, 2 intra-op and
+          # 1 inter-op thread, PiperConfig.from_dict, PiperVoice(session=...,config=...),
+          # then synthesize_wav to /out after a separately reviewed approval.
+          PY
+          # Freeze staged files. Only the isolated /out directory is writable.
+          sudo -n chown -R root:root "$root"
+          sudo -n chmod -R a-w "$root"
+          sudo -n chmod 1777 "$root/out" "$root/tmp"
+          echo "Staging complete; no inference package installation or import performed"
+      - name: Verify private-root interpreter and read-only staging
+        shell: bash
+        run: |
+          set -euo pipefail
+          root="$PIPER_ROOT"
+          test -d "$root/runtime"
+          log="$RUNNER_TEMP/piper-root-probe.log"
+          sudo -n systemd-run --wait --pipe --collect --quiet \
+            -p "RootDirectory=$root" -p MountAPIVFS=yes -p DynamicUser=yes \
+            -p PrivateNetwork=yes -p PrivateDevices=yes -p NoNewPrivileges=yes \
+            -p ProtectSystem=strict -p ProtectHome=yes -p ProtectProc=invisible \
+            -p ProtectKernelTunables=yes -p ProtectKernelModules=yes -p ProtectControlGroups=yes \
+            -p RestrictNamespaces=yes -p RestrictAddressFamilies=AF_UNIX \
+            -p CapabilityBoundingSet= -p MemoryMax=3G -p MemorySwapMax=0 \
+            -p CPUQuota=200% -p TasksMax=32 -p RuntimeMaxSec=60s -p TimeoutStopSec=3s \
+            -p KillMode=control-group -p LimitFSIZE=1048576 -p LimitCORE=0 \
+            -p "ReadOnlyPaths=/runtime /model" -p "ReadWritePaths=/out" \
+            --setenv=LD_LIBRARY_PATH=/runtime/python/lib --setenv=OPENBLAS_NUM_THREADS=2 \
+            --setenv=OMP_NUM_THREADS=2 --setenv=HOME=/nonexistent \
+            /runtime/python/bin/python3.13 -I -S -B /runtime/worker.py --probe | tee "$log"
+          grep -F "PRIVATE ROOT PROBE PASSED" "$log"
+          test "$(cat "$root/out/probe.txt")" = PASS
+          echo "No inference executed. PID namespace and full native runtime compatibility remain unverified."
+      - name: Cleanup and preserve approval locks
+        if: ${{ always() }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ -n "${PIPER_ROOT:-}" && "$PIPER_ROOT" =~ ^/var/tmp/piper-root\.[A-Za-z0-9]+$ ]]; then
+            sudo -n rm -rf --one-file-system -- "$PIPER_ROOT"
+          fi
+          rm -f -- "$RUNNER_TEMP/piper-root-probe.log"
+          echo "INSTALLATION_APPROVED=false"
+          echo "INFERENCE_APPROVED=false"
+          echo "COMMERCIAL_APPROVED=false"
+          echo "No inference artifacts, caches, private data or publication."
