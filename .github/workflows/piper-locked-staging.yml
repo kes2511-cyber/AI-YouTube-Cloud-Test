@@ -214,7 +214,9 @@ jobs:
           denied(lambda:socket.socket(socket.AF_UNIX,socket.SOCK_STREAM))
           denied(lambda:Path("/runtime/probe-write").write_text("x"))
           denied(lambda:Path("/model/probe-write").write_text("x"))
-          denied(lambda:Path("/host-only-preflight-marker").read_text())
+          denied(lambda:Path("/etc/os-release").read_text())
+          denied(lambda:Path("/unexpected-probe-write").write_text("x"))
+          print("Protected paths and thread-capable syscall checks passed so far",flush=True)
           denied(lambda:os.execve("/runtime/python/bin/python3.13",["python3.13","-c","pass"],{}))
           try:
               child=os.fork()
@@ -247,6 +249,8 @@ jobs:
           set -euo pipefail
           root="$PIPER_ROOT"
           test -d "$root/runtime"
+          test -r /etc/os-release
+          test ! -e "$root/etc/os-release"
           log="$RUNNER_TEMP/piper-root-probe.log"
           sudo -n systemd-run --wait --pipe --collect --quiet \
             -p "RootDirectory=$root" -p MountAPIVFS=yes -p DynamicUser=yes \
@@ -257,7 +261,7 @@ jobs:
             -p CapabilityBoundingSet= -p MemoryMax=3G -p MemorySwapMax=0 \
             -p CPUQuota=200% -p TasksMax=32 -p RuntimeMaxSec=60s -p TimeoutStopSec=3s \
             -p KillMode=control-group -p LimitFSIZE=1048576 -p LimitCORE=0 \
-            -p "ReadOnlyPaths=/runtime /model" -p "ReadWritePaths=/out" \
+            -p "ReadOnlyPaths=+/runtime +/model" -p "ReadWritePaths=+/out" \
             --setenv=LD_LIBRARY_PATH=/runtime/python/lib --setenv=OPENBLAS_NUM_THREADS=2 \
             --setenv=OMP_NUM_THREADS=2 --setenv=HOME=/nonexistent \
             /runtime/python/bin/python3.13 -I -S -B /runtime/worker.py --probe | tee "$log"
